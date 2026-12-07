@@ -339,6 +339,22 @@ class Prefs(context: Context) {
         get() = sp.getBoolean(KEY_SOFT_DECODER_FAILED, false)
         set(value) = sp.edit().putBoolean(KEY_SOFT_DECODER_FAILED, value).apply()
 
+    /**
+     * Places whose recordings the forgiving decoder could not keep up with on
+     * this box - a recorder's address, or "this box" for its own drive.
+     * Recordings from one of them start on the television's own decoder.
+     */
+    fun recordingDroppedFrames(source: String): Boolean {
+        if (source.isBlank()) return false
+        return (sp.getStringSet(KEY_DROPPED_SOURCES, emptySet()) ?: emptySet()).contains(source)
+    }
+
+    fun rememberRecordingDroppedFrames(source: String) {
+        if (source.isBlank()) return
+        val set = HashSet(sp.getStringSet(KEY_DROPPED_SOURCES, emptySet()) ?: emptySet())
+        if (set.add(source)) sp.edit().putStringSet(KEY_DROPPED_SOURCES, set).apply()
+    }
+
     var awayBox: String
         get() = sp.getString(KEY_AWAY_BOX, "") ?: ""
         set(value) = sp.edit().putString(KEY_AWAY_BOX, value.trim()).apply()
@@ -813,6 +829,7 @@ class Prefs(context: Context) {
         const val KEY_SHARE = "share_recordings"
         const val KEY_AWAY_BOX = "away_box"
         const val KEY_SOFT_DECODER_FAILED = "soft_decoder_failed"
+        const val KEY_DROPPED_SOURCES = "recording_dropped_sources"
 
         /** More lines than anyone has; a list that can never grow for ever. */
         const val MAX_ACCOUNTS = 6

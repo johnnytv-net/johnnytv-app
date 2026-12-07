@@ -32,6 +32,7 @@ import kotlinx.coroutines.withContext
 import android.os.Looper
 import android.os.Handler
 import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.mediacodec.MediaCodecUtil
 
 @OptIn(UnstableApi::class)
@@ -107,6 +108,14 @@ class PlayerActivity : AppCompatActivity() {
     /** Recordings go to the television's own decoder first once software has failed on this box. */
     private var hardwareFirst = false
 
+    /** Where this recording is served from, so a switch of decoder is remembered for that place only. */
+    private var recordingSource = ""
+
+    /** Frames the decoder was too slow to show, and when the current run of them began. */
+    private var droppedTotal = 0
+    private var droppedRun = 0
+    private var droppedRunStartedAt = 0L
+
     /** When the picture last stopped moving, so a stall can be caught early. */
     private var stalledSince = 0L
 
@@ -151,7 +160,21 @@ class PlayerActivity : AppCompatActivity() {
 
         urls = intent.getStringArrayListExtra(EXTRA_URLS) ?: emptyList()
         playlist = intent.getBooleanExtra(EXTRA_PLAYLIST, false)
-        hardwareFirst = prefs.softwareDecoderFailed
+        recordingSource = recordingSourceOf(urls.firstOrNull())
+        /*
+         * WHICH DECODER A RECORDING STARTS ON.
+         *
+         * The forgiving decoder is the right first choice on a Shield playing
+         * its own much-rejoined recordings. It is the wrong one in three
+         * cases, and in each the television's own decoder goes first:
+         * software has already given up on this box; the box is a light one
+         * (a Google TV or a Firestick), which cannot decode full 1080p in
+         * software at all; or recordings from this same place have already
+         * been seen to drop frames here.
+         */
+        hardwareFirst = prefs.softwareDecoderFailed ||
+            (playlist && BoxMemory.isLight(this)) ||
+            (playlist && prefs.recordingDroppedFrames(recordingSource))
         title = intent.getStringExtra(EXTRA_TITLE) ?: ""
         contentId = intent.getStringExtra(EXTRA_CONTENT_ID) ?: ""
         kind = runCatching { Kind.valueOf(intent.getStringExtra(EXTRA_KIND) ?: Kind.LIVE.name) }
@@ -182,6 +205,9 @@ class PlayerActivity : AppCompatActivity() {
                     urls = parts
                     playlist = true
                     kind = Kind.VOD
+                    recordingSource = "this box"
+                    hardwareFirst = hardwareFirst || BoxMemory.isLight(this) ||
+                        prefs.recordingDroppedFrames(recordingSource)
                     title = recording.title
                     nowPlayingLabel.text = getString(R.string.record_watching_recording)
                     nowPlayingLabel.visibility = View.VISIBLE
@@ -1026,6 +1052,76 @@ class PlayerActivity : AppCompatActivity() {
             .setAudioAttributes(AudioAttributes.DEFAULT, /* handleAudioFocus= */ true)
             .build()
 
+        if (playlist) {
+            droppedTotal = 0
+            droppedRun = 0
+            droppedRunStartedAt = 0L
+            exo.addAnalyticsListener(object : AnalyticsListener {
+                override fun onVideoDecoderInitialized(
+                    eventTime: AnalyticsListener.EventTime,
+                    decoderName: String,
+                    initializedTimestampMs: Long,
+                    initializationDurationMs: Long
+                ) {
+                    // The name says which kind took the job: c2.android.* and
+                    // OMX.google.* are the software ones.
+                    PlaybackLog.add(
+                        this@PlayerActivity,
+                        "decoder in use: " + decoderName +
+                            (if (hardwareFirst) "  (television's own first)" else "  (software first)")
+                    )
+                }
+
+                /*
+                 * A PICTURE THAT CANNOT KEEP UP.
+                 *
+                 * A sports recording at sixty pictures a second is twice the
+                 * work of an ordinary programme, and the software decoder
+                 * falls behind on it. Nothing fails and nothing is reported:
+                 * the player quietly throws away the pictures that arrive too
+                 * late, and what the viewer sees is a recording with nothing
+                 * wrong with it jittering all the way through.
+                 *
+                 * The player does count what it throws away. A join between
+                 * parts costs a handful; a decoder that is not up to the job
+                 * loses them continuously. So a hundred lost inside twenty
+                 * seconds, on the software path, is taken as the second case:
+                 * the recording is opened again where it was on the
+                 * television's own decoder, and recordings from the same
+                 * place start there next time.
+                 */
+                override fun onDroppedVideoFrames(
+                    eventTime: AnalyticsListener.EventTime,
+                    droppedFrames: Int,
+                    elapsedMs: Long
+                ) {
+                    if (player !== exo) return
+                    val now = android.os.SystemClock.elapsedRealtime()
+                    if (droppedRunStartedAt == 0L || now - droppedRunStartedAt > DROP_WINDOW_MS) {
+                        droppedRunStartedAt = now
+                        droppedRun = 0
+                    }
+                    droppedRun += droppedFrames
+                    droppedTotal += droppedFrames
+                    PlaybackLog.add(
+                        this@PlayerActivity,
+                        "dropped " + droppedFrames + " frames in " + elapsedMs + "ms  (" +
+                            droppedTotal + " so far)  at " + exo.currentPosition + "ms"
+                    )
+                    if (!hardwareFirst && !chasing && droppedRun >= DROP_LIMIT) {
+                        hardwareFirst = true
+                        prefs.rememberRecordingDroppedFrames(recordingSource)
+                        PlaybackLog.add(
+                            this@PlayerActivity,
+                            "software decoder cannot keep up - opening again on the television's own decoder"
+                        )
+                        releasePlayer()
+                        startPlayback()
+                    }
+                }
+            })
+        }
+
         exo.addListener(object : Player.Listener {
             override fun onPlayerError(error: PlaybackException) {
                 if (playlist) {
@@ -1116,7 +1212,8 @@ class PlayerActivity : AppCompatActivity() {
                     PlaybackLog.add(
                         this@PlayerActivity,
                         "video decoder: " + (exo.videoFormat?.sampleMimeType ?: "none") +
-                            " " + (exo.videoFormat?.width ?: 0) + "x" + (exo.videoFormat?.height ?: 0)
+                            " " + (exo.videoFormat?.width ?: 0) + "x" + (exo.videoFormat?.height ?: 0) +
+                            "  " + (exo.videoFormat?.frameRate?.takeIf { it > 0f }?.let { it.toInt().toString() + " a second" } ?: "rate not stated")
                     )
                 }
                 if (playlist) {
@@ -1458,6 +1555,16 @@ class PlayerActivity : AppCompatActivity() {
         pendingRetry = null
     }
 
+    /**
+     * Where a recording comes from: the recorder's address for one played over
+     * the network, "this box" for one on the box's own drive.
+     */
+    private fun recordingSourceOf(address: String?): String {
+        if (address == null) return ""
+        if (!address.startsWith("http://") && !address.startsWith("https://")) return "this box"
+        return runCatching { android.net.Uri.parse(address).host }.getOrNull() ?: ""
+    }
+
     private fun releasePlayer() {
         val feed = steadyFeed
         steadyFeed = null
@@ -1543,6 +1650,10 @@ class PlayerActivity : AppCompatActivity() {
          * plenty of lead, and small enough that the count never matters.
          */
         private const val BATCH = 200
+
+        /** This many pictures thrown away inside the window means the decoder is not keeping up. */
+        private const val DROP_LIMIT = 100
+        private const val DROP_WINDOW_MS = 20_000L
 
         private const val RETRIES_PER_URL = 2
         private const val RETRY_DELAY_MS = 1_200L
